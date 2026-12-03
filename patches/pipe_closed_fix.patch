@@ -1,0 +1,51 @@
+--- a/integrations/http/WebChatHttpBridge.kt	2026-09-18 02:30:36.000000000 +0000
++++ b/integrations/http/WebChatHttpBridge.kt	2026-12-02 23:00:43.536967479 +0000
+@@ -1097,6 +1097,11 @@
+         val pipeOutput = PipedOutputStream(pipeInput)
+         val activeChatId = AtomicReference(chatId)
+         val streamJob: Job = serviceScope.launch(Dispatchers.IO) {
++            // 兜底：use 块退出时 close() 若抛异常（客户端断开导致 pipe 写端关闭 -> "Pipe closed"），
++            // 该异常发生在 try/catch(IOException) 作用域之外，会逃逸出协程，
++            // 最终被 GlobalExceptionHandler 捕获 -> startActivity(CrashReportActivity) + exitProcess(1)。
++            // 用 runCatching 包住整个 use 块，确保 close 阶段的异常只记日志、不杀进程。
++            runCatching {
+             pipeOutput.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                 try {
+                     val switched = switchAppChatContext(
+@@ -1252,8 +1257,11 @@
+                     core.cancelMessage(activeChatId.get())
+                 }
+             }
++            }.onFailure { t ->
++                if (t is CancellationException) throw t
++                AppLogger.w(TAG, "Web SSE stream closed with error for chatId=$chatId: ${t.message}")
++            }
+         }
+-
+         val responseInput = object : FilterInputStream(pipeInput) {
+             override fun close() {
+                 try {
+--- a/api/chat/AIForegroundService.kt	2026-09-18 02:30:36.000000000 +0000
++++ b/api/chat/AIForegroundService.kt	2026-12-02 23:01:05.916967471 +0000
+@@ -51,6 +51,7 @@
+ import com.ai.assistance.operit.data.repository.WorkflowRepository
+ import com.ai.assistance.operit.ui.main.MainActivity
+ import com.ai.assistance.operit.util.WaifuMessageProcessor
++import kotlinx.coroutines.CoroutineExceptionHandler
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -718,7 +719,12 @@
+     @Volatile
+     private var lastAppliedRuntimeTaskViewHidden: Boolean? = null
+ 
+-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
++    private val serviceScope = CoroutineScope(
++        SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, throwable ->
++            // 兜底：协程内未捕获的异常不应导致整个进程被 GlobalExceptionHandler 杀掉
++            AppLogger.e("AIForegroundService", "Uncaught coroutine exception in serviceScope", throwable)
++        }
++    )
+     private val chatRuntimeHolder by lazy { ChatRuntimeHolder.getInstance(applicationContext) }
+     private val wakePrefs by lazy { WakeWordPreferences(applicationContext) }
+     @Volatile
