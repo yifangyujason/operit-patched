@@ -1,0 +1,60 @@
+--- a/app/build.gradle.kts
++++ b/app/build.gradle.kts
+@@ -385,6 +385,31 @@
+                 keyPassword = releaseKeyPassword
+             }
+         }
++
++        // --- fixed signing (patched) ---
++        // 用配置好的固定 keystore 建一个独立 signingConfig，
++        // 让 debug / nightly 两种 buildType 每次都产出相同签名，
++        // 从而可以 install -r 覆盖上一版。未配置时自动回落。
++        val fixedStoreFilePath = localProperties.getProperty("FIXED_STORE_FILE")
++        val fixedStorePassword = localProperties.getProperty("FIXED_STORE_PASSWORD")
++        val fixedKeyAlias = localProperties.getProperty("FIXED_KEY_ALIAS")
++        val fixedKeyPassword = localProperties.getProperty("FIXED_KEY_PASSWORD")
++        if (fixedStoreFilePath != null &&
++            fixedStorePassword != null &&
++            fixedKeyAlias != null &&
++            fixedKeyPassword != null &&
++            File(fixedStoreFilePath).exists()
++        ) {
++            create("fixed") {
++                storeFile = file(fixedStoreFilePath)
++                storePassword = fixedStorePassword
++                keyAlias = fixedKeyAlias
++                keyPassword = fixedKeyPassword
++            }
++            logger.lifecycle("[fixed-signing] enabled: $fixedStoreFilePath (alias=$fixedKeyAlias)")
++        } else {
++            logger.lifecycle("[fixed-signing] not configured, fallback to default debug signer")
++        }
+     }
+ 
+     externalNativeBuild {
+@@ -420,6 +445,7 @@
+ 
+     buildTypes {
+         val releaseSigningConfig = signingConfigs.findByName("release")
++        val fixedSigningConfig = signingConfigs.findByName("fixed")
+ 
+         release {
+             isMinifyEnabled = false
+@@ -434,7 +460,7 @@
+         }
+         debug {
+             applicationIdSuffix = ".debug"
+-            signingConfig = signingConfigs.getByName("debug")
++            signingConfig = fixedSigningConfig ?: signingConfigs.getByName("debug")
+             resValue("string", "app_name", "Operit Debug")
+         }
+         create("clone") {
+@@ -457,7 +483,7 @@
+                 signingConfig = releaseSigningConfig
+             }
+             matchingFallbacks += listOf("release")
+-            signingConfig = signingConfigs.getByName("debug")
++            signingConfig = fixedSigningConfig ?: signingConfigs.getByName("debug")
+         }
+     }
+     applicationVariants.all {
