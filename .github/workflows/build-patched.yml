@@ -12,6 +12,7 @@ on:
         options:
           - assembleDebug
           - ':app:assembleClone'
+          - ':app:assembleNightly'
 
 concurrency:
   group: build-patched-${{ github.ref }}
@@ -196,6 +197,44 @@ jobs:
         run: |
           set -euo pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      # 方案2：固定签名。把 Secret 里的 keystore 还原成文件，
+      # 写进 local.properties 的 FIXED_* 四项，再打 signing patch。
+      # debug / nightly 会优先用这套签名，因此每次构建的签名都一致，
+      # 可以直接 pm install -r 覆盖上一次的构建产物。
+      # 未配置 Secret 时该步骤自动跳过，构建行为与原来完全相同。
+      - name: Configure fixed signing
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        env:
+          FIXED_STORE_B64: ${{ secrets.FIXED_STORE_B64 }}
+          FIXED_STORE_PASSWORD: ${{ secrets.FIXED_STORE_PASSWORD }}
+          FIXED_KEY_ALIAS: ${{ secrets.FIXED_KEY_ALIAS }}
+          FIXED_KEY_PASSWORD: ${{ secrets.FIXED_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FIXED_STORE_B64:-}" ]; then
+            echo "::warning::FIXED_STORE_B64 未配置，跳过固定签名，沿用默认 debug signer"
+            exit 0
+          fi
+          STORE="$RUNNER_TEMP/operit-fixed.p12"
+          printf '%s' "$FIXED_STORE_B64" | tr -d '\n' | base64 -d > "$STORE"
+          test -s "$STORE"
+          echo "keystore restored: $(wc -c < "$STORE") bytes"
+          {
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "FIXED_STORE_FILE=$STORE"
+            echo "FIXED_STORE_PASSWORD=$FIXED_STORE_PASSWORD"
+            echo "FIXED_KEY_ALIAS=$FIXED_KEY_ALIAS"
+            echo "FIXED_KEY_PASSWORD=$FIXED_KEY_PASSWORD"
+          } > local.properties
+          P="$GITHUB_WORKSPACE/ci/patches/fixed_signing.patch"
+          test -f "$P"
+          patch -p1 --dry-run < "$P"
+          patch -p1 < "$P"
+          echo '--- verify fixed signing patch ---'
+          grep -n 'fixed-signing' app/build.gradle.kts | head -5
+          grep -n 'fixedSigningConfig ?' app/build.gradle.kts | head -5
 
       - name: Run Gradle build
         shell: bash
