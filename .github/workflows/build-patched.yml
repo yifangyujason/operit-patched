@@ -1,0 +1,229 @@
+name: Build Patched APK
+
+# 只保留手动触发，避免 push 自动运行
+on:
+  workflow_dispatch:
+    inputs:
+      gradle_task:
+        description: 'Gradle task to run'
+        required: true
+        default: 'assembleDebug'
+        type: choice
+        options:
+          - assembleDebug
+          - ':app:assembleClone'
+
+concurrency:
+  group: build-patched-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: 'https://github.com/AAswordman/Operit.git'
+  UPSTREAM_REF: 'v1.12.2'
+  JAVA_VERSION: '21'
+  NODE_VERSION: '22'
+  ANDROID_NDK_VERSION: '25.1.8937393'
+  ANDROID_CMAKE_VERSION: '3.22.1'
+  ANDROID_API_LEVEL: '26'
+  RUST_VERSION: '1.88.0'
+  MANUAL_DEPS_DIR: 'manual-deps'
+
+jobs:
+  build:
+    name: Build patched Operit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+
+    steps:
+      # 本仓库只存 workflow + patch，源码由 runner 自己 clone 上游
+      - name: Checkout patch repo
+        uses: actions/checkout@v5
+        with:
+          path: ci
+
+      - name: Fetch upstream source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM" "$GITHUB_WORKSPACE/src"
+          cd "$GITHUB_WORKSPACE/src"
+          echo "HEAD = $(git rev-parse HEAD)"
+          test -f settings.gradle.kts && echo "settings.gradle.kts OK"
+          test -f gradlew && echo "gradlew OK"
+
+      - name: Apply Pipe closed fix
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          P="$GITHUB_WORKSPACE/ci/patches/pipe_closed_fix.patch"
+          test -f "$P" && echo "patch found: $P"
+          patch -p1 --dry-run -d app/src/main/java/com/ai/assistance/operit < "$P"
+          patch -p1 -d app/src/main/java/com/ai/assistance/operit < "$P"
+          echo '--- verify runCatching ---'
+          grep -n 'runCatching {' app/src/main/java/com/ai/assistance/operit/integrations/http/WebChatHttpBridge.kt | head -5
+          echo '--- verify CoroutineExceptionHandler ---'
+          grep -n 'CoroutineExceptionHandler' app/src/main/java/com/ai/assistance/operit/api/chat/AIForegroundService.kt | head -5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Initialize terminal submodule
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          git submodule sync -- terminal
+          git submodule update --init --recursive --depth 1 terminal
+          git submodule status -- terminal
+
+      - name: Set up JDK
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install Android SDK, NDK and CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "platforms;android-36" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "ndk;$ANDROID_NDK_VERSION" \
+            "cmake;$ANDROID_CMAKE_VERSION"
+
+      - name: Restore Android CMake source cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            **/.cxx/operit_deps/*-src
+          key: android-cmake-sources-${{ runner.os }}-${{ runner.arch }}-arm64-v8a-ndk-${{ env.ANDROID_NDK_VERSION }}-cmake-${{ env.ANDROID_CMAKE_VERSION }}-${{ hashFiles('src/cmake/**', 'src/**/CMakeLists.txt', 'src/**/*.cmake', 'src/**/build.gradle.kts', 'src/gradle.properties') }}
+
+      - name: Restore Android dependency cache
+        id: cache-manual-deps
+        uses: actions/cache@v5
+        with:
+          path: src/${{ env.MANUAL_DEPS_DIR }}
+          key: android-full-deps-${{ runner.os }}-${{ hashFiles('src/ci/script/download_android_dependencies.sh', 'src/ci/script/prepare_android_dependencies.py') }}
+
+      - name: Download Android dependencies
+        if: steps.cache-manual-deps.outputs.cache-hit != 'true'
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: bash ci/script/download_android_dependencies.sh full "$MANUAL_DEPS_DIR"
+
+      - name: Prepare Android dependencies
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          python3 ci/script/prepare_android_dependencies.py \
+            --profile full \
+            --archives "$MANUAL_DEPS_DIR" \
+            --repository "$GITHUB_WORKSPACE/src"
+
+      - name: Restore native ripgrep cache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/tools/native_ripgrep/target
+          key: native-ripgrep-arm64-${{ runner.os }}-${{ runner.arch }}-ndk-${{ env.ANDROID_NDK_VERSION }}-api-${{ env.ANDROID_API_LEVEL }}-rust-${{ env.RUST_VERSION }}-${{ hashFiles('src/tools/native_ripgrep/Cargo.toml', 'src/tools/native_ripgrep/Cargo.lock', 'src/tools/native_ripgrep/**/*.rs') }}
+
+      - name: Build native ripgrep
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup target add --toolchain "$RUST_VERSION" aarch64-linux-android
+          cargo "+$RUST_VERSION" build \
+            --manifest-path tools/native_ripgrep/Cargo.toml \
+            --release \
+            --target aarch64-linux-android \
+            --locked
+          install -Dm755 \
+            tools/native_ripgrep/target/aarch64-linux-android/release/liboperit_ripgrep.so \
+            app/src/main/jniLibs/arm64-v8a/liboperit_ripgrep.so
+          test -s app/src/main/jniLibs/arm64-v8a/liboperit_ripgrep.so
+
+      - name: Install JavaScript dependencies
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          npm install -g pnpm@10.34.5
+          npm ci --no-audit --no-fund
+          npm --prefix web-chat ci --no-audit --no-fund
+
+      - name: Build WebChat assets
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: npm run build:webchat
+
+      - name: Build bundled ToolPkg packages
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          npm run build:examples:github
+          python3 tools/example_packages/sync_example_packages.py --no-hot-reload
+
+      - name: Configure Android SDK path
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        run: |
+          set -euo pipefail
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+
+      - name: Run Gradle build
+        shell: bash
+        working-directory: ${{ github.workspace }}/src
+        env:
+          DISPATCH_GRADLE_TASK: ${{ inputs.gradle_task }}
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew "$DISPATCH_GRADLE_TASK" --stacktrace --no-daemon
+
+      - name: Upload build reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: patched-android-reports-${{ github.run_number }}
+          path: |
+            src/app/build/reports/**
+            src/build/reports/**
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: patched-operit-apk-${{ github.run_number }}
+          path: |
+            src/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 14
