@@ -73,3 +73,23 @@
          }
      }
      applicationVariants.all {
+@@ -552,12 +586,17 @@
+     }
+ }
+ 
++// --- rotation signing disabled (patched) ---
++// 上游 APK key rotation 要求 local.properties 提供 RELEASE_STORE_FILE
++// 与 APK_ROTATION_* 共 9 项，缺失时 assembleNightly 会在
++// signRotatedNightlyApk 直接 fail。自建发布只需一套稳定签名，
++// 故不再挂接 rotation 任务（任务仍注册，只是不触发）。
+ tasks.matching { it.name == "assembleRelease" }.configureEach {
+-    finalizedBy(signRotatedReleaseApk)
++    // finalizedBy(signRotatedReleaseApk)
+ }
+ 
+ tasks.matching { it.name == "assembleNightly" }.configureEach {
+-    finalizedBy(signRotatedNightlyApk)
++    // finalizedBy(signRotatedNightlyApk)
+ }
+ 
+ tasks.named("preBuild") {
